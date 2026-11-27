@@ -12,6 +12,7 @@ Vertex AI Endpoints are not viable or explicitly requested.
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 import re
@@ -613,14 +614,22 @@ def generate_vertex_commands(
     
     if is_tpu:
         container_image = container_image or VERTEX_TPU_VLLM_CONTAINER
-        shm_size = 32768
+        # Vertex AI container root overlay disk has <2 GiB free after unpacking vllm-tpu;
+        # mount generous host RAM tmpfs (/dev/shm) for Hugging Face weights and XLA caches.
+        shm_size = 65536 if gpu_count <= 1 else 163840
         timeout_sec = 7200
         env_vars = [
             "PJRT_DEVICE=TPU",
             "VLLM_TPU_ENABLE_PALLAS=1",
+            "VLLM_ENGINE_READY_TIMEOUT_S=3600",
             "RAY_DEDUP_LOGS=0",
             "RAY_USAGE_STATS_ENABLED=0",
             "PYTHONUNBUFFERED=1",
+            "HF_HOME=/dev/shm/hf_cache",
+            "HF_HUB_DISABLE_XET=1",
+            "XDG_CACHE_HOME=/dev/shm/xdg_cache",
+            "VLLM_XLA_CACHE_PATH=/dev/shm/xla_cache",
+            "TMPDIR=/dev/shm",
         ]
         if gcs_model_path:
             env_vars.append(f"GCS_MODEL_PATH={gcs_model_path}")
@@ -630,18 +639,33 @@ def generate_vertex_commands(
         token_env = f' \\\n    --container-env-vars="{env_vars_str}"'
 
         served_model = "/tmp/model" if gcs_model_path else model_id
-        container_args = (
-            f"--model={served_model},"
-            f"--port=8080,"
-            f"--tensor-parallel-size={tensor_parallel},"
-            f"--max-model-len={max_model_len},"
-            f"--gpu-memory-utilization={gpu_memory_utilization:.2f},"
-            f"--block-size=16,"
-            f"--no-enable-prefix-caching,"
-            f"--disable-chunked-mm-input,"
-            f"--trust-remote-code"
-            f"{quant_flag}"
+        # Hybrid Mamba/Gated-DeltaNet architectures align attention and recurrent state page sizes
+        # dynamically; forcing --block-size=16 conflicts with HMA page alignment. Setting explicit
+        # zero limits in --limit-mm-per-prompt ensures tpu_inference disables vision precompilation
+        # alongside --language-model-only (using gcloud's ^;^ delimiter to preserve JSON commas).
+        is_hybrid_arch = any(
+            k in model_id.lower()
+            for k in ("qwen3.5", "qwen3.6", "qwen3.8", "qwen3_5", "mamba", "jamba", "bamba", "zamba")
         )
+        tpu_args = [
+            f"--model={served_model}",
+            "--port=8080",
+            f"--tensor-parallel-size={tensor_parallel}",
+            f"--max-model-len={max_model_len}",
+            f"--gpu-memory-utilization={gpu_memory_utilization:.2f}",
+        ]
+        if not is_hybrid_arch:
+            tpu_args.append("--block-size=16")
+        tpu_args.extend([
+            "--no-enable-prefix-caching",
+            "--disable-chunked-mm-input",
+            '--limit-mm-per-prompt={"image":0,"video":0}',
+            "--language-model-only",
+            "--trust-remote-code",
+        ])
+        if quantization and quantization != "none":
+            tpu_args.append(f"--quantization={quantization}")
+        container_args = "^;^" + ";".join(tpu_args)
     else:
         container_image = container_image or VERTEX_VLLM_CONTAINER
         shm_size = 16384
@@ -688,7 +712,7 @@ def generate_vertex_commands(
         f'    --container-health-route="/health" \\\n'
         f"    --container-shared-memory-size-mb={shm_size} \\\n"
         f"    --container-deployment-timeout-seconds={timeout_sec} \\\n"
-        f'    --container-args="{container_args}"'
+        f"    --container-args='{container_args}'"
         f"{token_env} \\\n"
         f'    --format="value(model)")'
     )
@@ -1686,14 +1710,20 @@ Examples:
 
             if is_tpu:
                 container_image = args.container_image or VERTEX_TPU_VLLM_CONTAINER
-                shm_size = 32768
+                shm_size = 65536 if gpu_count <= 1 else 163840
                 timeout_sec = 7200
                 env_vars = [
                     "PJRT_DEVICE=TPU",
                     "VLLM_TPU_ENABLE_PALLAS=1",
+                    "VLLM_ENGINE_READY_TIMEOUT_S=3600",
                     "RAY_DEDUP_LOGS=0",
                     "RAY_USAGE_STATS_ENABLED=0",
                     "PYTHONUNBUFFERED=1",
+                    "HF_HOME=/dev/shm/hf_cache",
+                    "HF_HUB_DISABLE_XET=1",
+                    "XDG_CACHE_HOME=/dev/shm/xdg_cache",
+                    "VLLM_XLA_CACHE_PATH=/dev/shm/xla_cache",
+                    "TMPDIR=/dev/shm",
                 ]
                 if args.gcs_model_path:
                     env_vars.append(f"GCS_MODEL_PATH={args.gcs_model_path}")
@@ -1703,20 +1733,33 @@ Examples:
                 token_env = f'--container-env-vars="{env_vars_str}"'
 
                 served_model = "/tmp/model" if args.gcs_model_path else args.model
-                # Note: --swap-space is unsupported in vLLM Cloud TPU builds (vllm.entrypoints.openai.api_server)
-                # and causes immediate argparse failure (exit code 2). KV blocks are managed directly in TPU HBM.
-                container_args = (
-                    f"--model={served_model},"
-                    f"--port=8080,"
-                    f"--tensor-parallel-size={tensor_parallel},"
-                    f"--max-model-len={effective_max_model_len},"
-                    f"--gpu-memory-utilization={effective_gpu_memory_utilization:.2f},"
-                    f"--block-size=16,"
-                    f"--no-enable-prefix-caching,"
-                    f"--disable-chunked-mm-input,"
-                    f"--trust-remote-code"
-                    f"{quant_flag}"
+                # --swap-space is unsupported in vLLM Cloud TPU builds (exit code 2). Hybrid
+                # linear-attention models compute unified attention/recurrent block sizes dynamically,
+                # and explicit zero --limit-mm-per-prompt + --language-model-only disables both
+                # vision weight loading and tpu_inference vision warmup precompilation.
+                is_hybrid_arch = any(
+                    k in args.model.lower()
+                    for k in ("qwen3.5", "qwen3.6", "qwen3.8", "qwen3_5", "mamba", "jamba", "bamba", "zamba")
                 )
+                tpu_args = [
+                    f"--model={served_model}",
+                    "--port=8080",
+                    f"--tensor-parallel-size={tensor_parallel}",
+                    f"--max-model-len={effective_max_model_len}",
+                    f"--gpu-memory-utilization={effective_gpu_memory_utilization:.2f}",
+                ]
+                if not is_hybrid_arch:
+                    tpu_args.append("--block-size=16")
+                tpu_args.extend([
+                    "--no-enable-prefix-caching",
+                    "--disable-chunked-mm-input",
+                    '--limit-mm-per-prompt={"image":0,"video":0}',
+                    "--language-model-only",
+                    "--trust-remote-code",
+                ])
+                if args.quantization and args.quantization != "none":
+                    tpu_args.append(f"--quantization={args.quantization}")
+                container_args = "^;^" + ";".join(tpu_args)
             else:
                 container_image = args.container_image or VERTEX_VLLM_CONTAINER
                 shm_size = 16384
@@ -1744,7 +1787,10 @@ Examples:
                 )
 
             print("Step 2: Checking / Uploading model to Vertex Model Registry...")
-            model_display_name = f"{resource_name}-model-{effective_max_model_len}"
+            spec_hash = hashlib.sha256(
+                f"{container_image}|{container_args}|{env_vars_str}|{shm_size}".encode("utf-8")
+            ).hexdigest()[:6]
+            model_display_name = f"{resource_name}-model-{effective_max_model_len}-{spec_hash}"
             query_model = subprocess.run(
                 ["gcloud", "ai", "models", "list", f"--project={project}", f"--region={region}",
                  f"--filter=displayName={model_display_name}", "--format=value(name.basename())",
@@ -1767,7 +1813,7 @@ Examples:
                     f'--container-health-route="/health" '
                     f'--container-shared-memory-size-mb={shm_size} '
                     f'--container-deployment-timeout-seconds={timeout_sec} '
-                    f'--container-args="{container_args}" '
+                    f"--container-args='{container_args}' "
                     f'{token_env} '
                     f'--format="value(model)"'
                 )

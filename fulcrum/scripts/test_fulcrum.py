@@ -296,8 +296,10 @@ assert is_tpu_machine('g2-standard-48') is False
     assert "vllm/vllm-tpu:latest" in tpu_upload
     assert "PJRT_DEVICE=TPU" in tpu_upload
     assert "VLLM_TPU_ENABLE_PALLAS=1" in tpu_upload
-    assert "--container-shared-memory-size-mb=32768" in tpu_upload
+    assert "HF_HOME=/dev/shm/hf_cache" in tpu_upload
+    assert "--container-shared-memory-size-mb=163840" in tpu_upload
     assert "--container-deployment-timeout-seconds=7200" in tpu_upload
+    assert "--language-model-only" in tpu_upload
     assert "--swap-space" not in tpu_upload
     assert "--accelerator=" not in tpu_deploy
     assert "--accelerator " not in tpu_deploy

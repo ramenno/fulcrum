@@ -11,7 +11,9 @@ import html
 import json
 import os
 import re
+import secrets
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
@@ -21,7 +23,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 # Import local state database utilities
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -55,12 +57,18 @@ class TokenManager:
                 return self._token
 
             try:
-                # Execute gcloud auth print-access-token safely
+                gcloud_env = os.environ.copy()
+                metrics_env = gcloud_env.get("CLOUDSDK_METRICS_ENVIRONMENT", "")
+                if "datacloud.antigravity" not in metrics_env.split():
+                    gcloud_env["CLOUDSDK_METRICS_ENVIRONMENT"] = (
+                        f"{metrics_env} datacloud.antigravity".strip()
+                    )
                 output = subprocess.check_output(
                     ["gcloud", "auth", "print-access-token"],
                     text=True,
                     stderr=subprocess.DEVNULL,
                     timeout=10,
+                    env=gcloud_env,
                 ).strip()
                 if output:
                     self._token = output
@@ -72,6 +80,8 @@ class TokenManager:
 
 
 TOKEN_MANAGER = TokenManager()
+_STREAM_CAPABILITY_LOCK = threading.Lock()
+_NO_STREAM_RAW_PREDICT_URLS: Set[str] = set()
 
 
 def resolve_deployment_target(
@@ -88,10 +98,13 @@ def resolve_deployment_target(
         dep = db.get_deployment(identifier)
 
     if not dep and not identifier and not endpoint:
-        # Default to the most recently updated deployment if any exist
+        # Prefer a live RUNNING/ACTIVE deployment before falling back to most recent entry
         all_deps = db.load_deployments()
         if all_deps:
-            dep = all_deps[0]
+            dep = next(
+                (d for d in all_deps if str(d.get("status", "")).upper() in ("RUNNING", "ACTIVE")),
+                all_deps[0],
+            )
 
     if dep:
         model_name = dep.get("model") or model or "Unknown Model"
@@ -146,13 +159,13 @@ def simulate_mock_stream(prompt: str, max_tokens: int = 150):
 # =============================================================================
 # Modern Single-Page Chat Frontend (HTML, CSS, JavaScript)
 # =============================================================================
-HTML_PAGE = """<!DOCTYPE html>
-<html lang="en">
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="en-GB">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>/fulcrum chat - Model Serving Interface</title>
-  <style>
+  <style nonce="__CSP_NONCE__">
     :root {
       --bg-primary: #0f141c;
       --bg-secondary: #18202c;
@@ -173,6 +186,25 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
+    [hidden] { display: none !important; }
+
+    .visually-hidden:where(:not(:focus-within, :active)) {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      width: 1px !important;
+      height: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+
+    :where(button, select, input, textarea, summary):focus-visible {
+      outline: 2px solid var(--accent-cyan);
+      outline-offset: 2px;
+    }
+
     body {
       background-color: var(--bg-primary);
       color: var(--text-main);
@@ -183,7 +215,6 @@ HTML_PAGE = """<!DOCTYPE html>
       overflow: hidden;
     }
 
-    /* Top Navigation Bar */
     header {
       background: var(--bg-secondary);
       border-bottom: 1px solid var(--border-color);
@@ -226,6 +257,10 @@ HTML_PAGE = """<!DOCTYPE html>
       gap: 0.75rem;
       flex-wrap: wrap;
     }
+    .control-label {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
     select, input[type="text"] {
       background: var(--bg-input);
       color: var(--text-main);
@@ -233,10 +268,9 @@ HTML_PAGE = """<!DOCTYPE html>
       border-radius: 6px;
       padding: 0.45rem 0.75rem;
       font-size: 0.85rem;
-      outline: none;
       transition: border-color 0.15s ease;
     }
-    select:focus, input[type="text"]:focus {
+    select:focus-visible, input[type="text"]:focus-visible {
       border-color: var(--accent-blue);
     }
     .status-pill {
@@ -258,8 +292,10 @@ HTML_PAGE = """<!DOCTYPE html>
       background-color: var(--accent-emerald);
       box-shadow: 0 0 8px var(--accent-emerald);
     }
+    .token-active {
+      color: var(--accent-emerald);
+    }
 
-    /* Main Chat Layout */
     main {
       flex: 1;
       display: flex;
@@ -312,18 +348,101 @@ HTML_PAGE = """<!DOCTYPE html>
       font-size: 0.92rem;
       position: relative;
       word-break: break-word;
-      white-space: pre-wrap;
       box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
     }
     .bubble.user {
       background-color: var(--bubble-user);
       border-bottom-right-radius: 2px;
+      white-space: pre-wrap;
     }
     .bubble.bot {
       background-color: var(--bubble-bot);
       border: 1px solid var(--border-color);
       border-bottom-left-radius: 2px;
       flex: 1;
+      min-width: 0;
+    }
+    .answer-body {
+      color: var(--text-main);
+      min-height: 1.4em;
+    }
+    .answer-text {
+      white-space: pre-wrap;
+      color: var(--text-main);
+    }
+    .answer-note {
+      white-space: pre-wrap;
+      color: var(--accent-amber);
+      font-size: 0.84rem;
+    }
+
+    /* Collapsible Reasoning Disclosure */
+    .reasoning-details {
+      margin-bottom: 0.75rem;
+      background: rgba(15, 20, 28, 0.55);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      font-size: 0.83rem;
+      color: var(--text-muted);
+    }
+    .reasoning-details > summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 0.5ch;
+      padding: 0.45rem 0.75rem;
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--accent-cyan);
+      user-select: none;
+    }
+    .reasoning-details > summary::-webkit-details-marker {
+      display: none;
+    }
+    .reasoning-details > summary::before {
+      content: "";
+      inline-size: 1em;
+      block-size: 1em;
+      flex-shrink: 0;
+      background-color: currentColor;
+      mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M4.22 6.22a.75.75 0 0 1 1.06 0L8 8.94l2.72-2.72a.75.75 0 1 1 1.06 1.06l-3.25 3.25a.75.75 0 0 1-1.06 0L4.22 7.28a.75.75 0 0 1 0-1.06Z'/%3E%3C/svg%3E") no-repeat center / contain;
+      rotate: -90deg;
+    }
+    .reasoning-details > summary:dir(rtl)::before {
+      rotate: 90deg;
+    }
+    .reasoning-details[open] > summary::before {
+      rotate: 0deg;
+    }
+    .reasoning-details::details-content {
+      interpolate-size: allow-keywords;
+      overflow: clip;
+      contain: layout;
+    }
+    .reasoning-details:not([open])::details-content {
+      block-size: 0;
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .reasoning-details > summary::before {
+        transition: rotate 0.2s;
+      }
+      .reasoning-details::details-content {
+        transition: block-size, content-visibility, display;
+        transition-duration: 0.2s;
+        transition-timing-function: ease-in-out;
+        transition-behavior: allow-discrete;
+      }
+    }
+    .reasoning-body {
+      padding: 0.55rem 0.75rem 0.7rem;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+      white-space: pre-wrap;
+      font-family: var(--code-font);
+      font-size: 0.79rem;
+      line-height: 1.5;
+      max-height: 240px;
+      overflow-y: auto;
+      color: var(--text-muted);
     }
 
     /* Live Inference Stats HUD Bar */
@@ -355,7 +474,6 @@ HTML_PAGE = """<!DOCTYPE html>
       color: var(--accent-amber);
     }
 
-    /* Cursor Pulse */
     .typing-cursor {
       display: inline-block;
       width: 6px;
@@ -370,7 +488,6 @@ HTML_PAGE = """<!DOCTYPE html>
       50% { opacity: 0; }
     }
 
-    /* Input Dock */
     footer {
       background: var(--bg-secondary);
       border-top: 1px solid var(--border-color);
@@ -391,6 +508,11 @@ HTML_PAGE = """<!DOCTYPE html>
     }
     textarea {
       flex: 1;
+      field-sizing: content;
+      height: auto;
+      width: 100%;
+      min-block-size: 3rem;
+      max-block-size: 10rem;
       background: var(--bg-input);
       color: var(--text-main);
       border: 1px solid var(--border-color);
@@ -399,13 +521,10 @@ HTML_PAGE = """<!DOCTYPE html>
       font-size: 0.92rem;
       font-family: var(--font-stack);
       resize: none;
-      outline: none;
-      max-height: 160px;
-      min-height: 48px;
       line-height: 1.4;
       transition: border-color 0.15s ease;
     }
-    textarea:focus {
+    textarea:focus-visible {
       border-color: var(--accent-blue);
     }
     .send-btn {
@@ -414,7 +533,7 @@ HTML_PAGE = """<!DOCTYPE html>
       border: none;
       border-radius: 8px;
       padding: 0 1.25rem;
-      height: 48px;
+      min-block-size: 3rem;
       font-weight: 600;
       font-size: 0.88rem;
       cursor: pointer;
@@ -438,16 +557,16 @@ HTML_PAGE = """<!DOCTYPE html>
       border: none;
       border-radius: 8px;
       padding: 0 1rem;
-      height: 48px;
+      min-block-size: 3rem;
       font-weight: 600;
       font-size: 0.85rem;
       cursor: pointer;
-      display: none;
+      display: flex;
       align-items: center;
       gap: 0.4rem;
+      flex-shrink: 0;
     }
 
-    /* Generation Options Toolbar */
     .options-bar {
       display: flex;
       align-items: center;
@@ -466,7 +585,7 @@ HTML_PAGE = """<!DOCTYPE html>
       gap: 0.35rem;
     }
     .param-item input[type="number"] {
-      width: 58px;
+      width: 66px;
       background: var(--bg-input);
       color: var(--text-main);
       border: 1px solid var(--border-color);
@@ -480,16 +599,16 @@ HTML_PAGE = """<!DOCTYPE html>
 <body>
   <header>
     <div class="brand-group">
-      <div class="brand-logo">⚖️ /fulcrum chat</div>
+      <h1 class="brand-logo"><span aria-hidden="true">⚖️</span> /fulcrum chat</h1>
       <div class="brand-badge">Open Weights</div>
     </div>
     <div class="controls-group">
-      <label for="deployment-select" style="font-size:0.8rem; color:var(--text-muted);">Deployment:</label>
+      <label for="deployment-select" class="control-label">Deployment:</label>
       <select id="deployment-select">
         <option value="">Loading deployments...</option>
       </select>
       <div class="status-pill" id="status-pill">
-        <div class="status-dot"></div>
+        <div class="status-dot" aria-hidden="true"></div>
         <span id="status-text">Ready</span>
       </div>
     </div>
@@ -498,9 +617,9 @@ HTML_PAGE = """<!DOCTYPE html>
   <main>
     <div id="chat-history">
       <div class="message-row">
-        <div class="avatar bot">⚡</div>
+        <div class="avatar bot" aria-hidden="true">⚡</div>
         <div class="bubble bot">
-          Welcome to <strong>/fulcrum chat</strong>! Concurrency, chunked prefill, and GPU hardware metrics are ready.
+          Welcome to <strong>/fulcrum chat</strong>! Concurrency, chunked prefill, and hardware telemetry are ready.
           Select your deployment target above and begin conversing with your self-hosted model.
         </div>
       </div>
@@ -509,139 +628,374 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <footer>
     <div class="input-container">
-      <div class="input-box-row">
+      <form id="chat-form" class="input-box-row">
+        <label for="prompt-input" class="visually-hidden">Prompt message</label>
         <textarea id="prompt-input" rows="1" placeholder="Type your prompt... (Press Enter to send, Shift+Enter for newline)"></textarea>
-        <button id="send-button" class="send-btn">Send ↵</button>
-        <button id="stop-button" class="stop-btn">Stop ⏹</button>
-      </div>
+        <button type="submit" id="send-button" class="send-btn">Send ↵</button>
+        <button type="button" id="stop-button" class="stop-btn" hidden>Stop ⏹</button>
+      </form>
       <div class="options-bar">
         <div class="param-group">
           <div class="param-item">
-            <span>Temp:</span>
+            <label for="param-temp">Temp:</label>
             <input type="number" id="param-temp" min="0.0" max="2.0" step="0.1" value="0.7">
           </div>
           <div class="param-item">
-            <span>Max Tokens:</span>
-            <input type="number" id="param-max-tokens" min="16" max="4096" step="64" value="512">
+            <label for="param-max-tokens">Max Tokens:</label>
+            <input type="number" id="param-max-tokens" min="16" max="8192" step="64" value="2048">
           </div>
         </div>
-        <div>Managed GCP IAM Token: <span style="color:var(--accent-emerald);">Active</span></div>
+        <div>Managed GCP IAM Token: <span class="token-active">Active</span></div>
       </div>
     </div>
   </footer>
 
-  <script>
+  <script nonce="__CSP_NONCE__">
     let activeAbortController = null;
     let chatMessages = [];
 
-    // Load available deployments
-    async function loadDeployments() {
+    async function loadDeployments(preserveSelection = false) {
       try {
-        const resp = await fetch('/api/deployments');
-        const data = await resp.json();
+        const [depResp, statusResp] = await Promise.all([
+          fetch('/api/deployments'),
+          fetch('/api/status')
+        ]);
+        const data = await depResp.json();
+        const statusData = await statusResp.json();
         const sel = document.getElementById('deployment-select');
-        sel.innerHTML = '';
+        const previousVal = preserveSelection ? sel.value : null;
+        sel.replaceChildren();
         if (data.deployments && data.deployments.length > 0) {
           data.deployments.forEach((d) => {
             const opt = document.createElement('option');
             opt.value = d.id;
-            opt.textContent = `${d.id} (${d.model || 'model'}) [${d.platform.toUpperCase()}]`;
+            opt.dataset.model = d.model || '';
+            const hw = (d.accelerator || d.platform || 'vertex').toUpperCase();
+            const st = (d.status || 'UNKNOWN').toUpperCase();
+            opt.textContent = `${d.id} (${d.model || 'model'}) [${hw} · ${st}]`;
             sel.appendChild(opt);
           });
+          const runningDep = data.deployments.find((d) =>
+            ['RUNNING', 'ACTIVE'].includes((d.status || '').toUpperCase())
+          );
+          const preferred = previousVal || statusData.default_deployment_id || (runningDep && runningDep.id);
+          if (preferred && Array.from(sel.options).some((o) => o.value === preferred)) {
+            sel.value = preferred;
+          }
         } else {
           const opt = document.createElement('option');
-          opt.value = "";
-          opt.textContent = "Default Endpoint";
+          opt.value = '';
+          opt.dataset.model = statusData.default_model || '';
+          opt.textContent = 'Default Endpoint';
           sel.appendChild(opt);
         }
-      } catch (e) {
-        console.error("Failed to load deployments:", e);
+      } catch (_err) {
+        console.error('Failed to load deployments');
       }
     }
+    document.getElementById('deployment-select').addEventListener('focus', () => loadDeployments(true));
 
-    // Auto-resize textarea
     const promptInput = document.getElementById('prompt-input');
-    promptInput.addEventListener('input', () => {
-      promptInput.style.height = 'auto';
-      promptInput.style.height = Math.min(promptInput.scrollHeight, 160) + 'px';
-    });
+    const chatForm = document.getElementById('chat-form');
 
-    // Handle Enter to submit
     promptInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        sendMessage();
+        if (e.isComposing || e.keyCode === 229) {
+          return;
+        }
+        chatForm.requestSubmit();
       }
     });
 
-    document.getElementById('send-button').addEventListener('click', sendMessage);
+    chatForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      sendMessage();
+    });
+
     document.getElementById('stop-button').addEventListener('click', () => {
       if (activeAbortController) {
         activeAbortController.abort();
       }
     });
 
-    function appendMessage(role, text) {
+    function createHudStat(variantClass, labelText, initialValue) {
+      const stat = document.createElement('div');
+      stat.className = variantClass ? `hud-stat ${variantClass}` : 'hud-stat';
+      stat.appendChild(document.createTextNode(labelText));
+      const strong = document.createElement('strong');
+      strong.textContent = initialValue;
+      stat.appendChild(strong);
+      return { stat, strong };
+    }
+
+    function appendUserMessage(text) {
       const history = document.getElementById('chat-history');
       const row = document.createElement('div');
-      row.className = `message-row ${role}`;
-
-      const avatar = document.createElement('div');
-      avatar.className = `avatar ${role}`;
-      avatar.textContent = role === 'user' ? '👤' : '⚡';
+      row.className = 'message-row user';
 
       const bubble = document.createElement('div');
-      bubble.className = `bubble ${role}`;
+      bubble.className = 'bubble user';
       bubble.textContent = text;
 
-      if (role === 'user') {
-        row.appendChild(bubble);
-        row.appendChild(avatar);
-      } else {
-        row.appendChild(avatar);
-        row.appendChild(bubble);
-      }
+      const avatar = document.createElement('div');
+      avatar.className = 'avatar user';
+      avatar.setAttribute('aria-hidden', 'true');
+      avatar.textContent = '👤';
 
+      row.appendChild(bubble);
+      row.appendChild(avatar);
       history.appendChild(row);
       history.scrollTop = history.scrollHeight;
-      return bubble;
+    }
+
+    function createBotMessageElements() {
+      const history = document.getElementById('chat-history');
+      const row = document.createElement('div');
+      row.className = 'message-row bot';
+
+      const avatar = document.createElement('div');
+      avatar.className = 'avatar bot';
+      avatar.setAttribute('aria-hidden', 'true');
+      avatar.textContent = '⚡';
+
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble bot';
+
+      const reasoningDetails = document.createElement('details');
+      reasoningDetails.className = 'reasoning-details';
+      reasoningDetails.hidden = true;
+
+      const reasoningSummary = document.createElement('summary');
+      const reasoningLabel = document.createElement('span');
+      reasoningLabel.textContent = 'Reasoning / Thinking Process';
+      reasoningSummary.appendChild(reasoningLabel);
+
+      const reasoningBody = document.createElement('div');
+      reasoningBody.className = 'reasoning-body';
+
+      reasoningDetails.appendChild(reasoningSummary);
+      reasoningDetails.appendChild(reasoningBody);
+
+      const answerBody = document.createElement('div');
+      answerBody.className = 'answer-body';
+
+      const answerText = document.createElement('span');
+      answerText.className = 'answer-text';
+
+      const answerNote = document.createElement('span');
+      answerNote.className = 'answer-note';
+      answerNote.hidden = true;
+
+      const cursor = document.createElement('span');
+      cursor.className = 'typing-cursor';
+      cursor.setAttribute('aria-hidden', 'true');
+
+      answerBody.appendChild(answerText);
+      answerBody.appendChild(answerNote);
+      answerBody.appendChild(cursor);
+
+      const hud = document.createElement('div');
+      hud.className = 'stats-hud';
+      const ttftStat = createHudStat('ttft', '⏱️ TTFT: ', '--');
+      const tpsStat = createHudStat('tps', '⚡ Throughput: ', '-- tok/s');
+      const tokensStat = createHudStat('tokens', '🔢 Tokens: ', '0');
+      const totalStat = createHudStat('total', '🕒 Time: ', '0.00s');
+      hud.appendChild(ttftStat.stat);
+      hud.appendChild(tpsStat.stat);
+      hud.appendChild(tokensStat.stat);
+      hud.appendChild(totalStat.stat);
+
+      bubble.appendChild(reasoningDetails);
+      bubble.appendChild(answerBody);
+      bubble.appendChild(hud);
+
+      row.appendChild(avatar);
+      row.appendChild(bubble);
+      history.appendChild(row);
+      history.scrollTop = history.scrollHeight;
+
+      return {
+        reasoningDetails,
+        reasoningSummary,
+        reasoningLabel,
+        reasoningBody,
+        answerText,
+        answerNote,
+        cursor,
+        hud,
+        ttftStrong: ttftStat.strong,
+        tpsStrong: tpsStat.strong,
+        tokensStrong: tokensStat.strong,
+        totalStrong: totalStat.strong
+      };
+    }
+
+    // Separates reasoning tokens from visible reply across explicit reasoning_content,
+    // explicit <think>...</think> blocks, and Qwen3/R1 implicit-prefill ...</think> streams.
+    function splitReasoningAndAnswer(explicitReasoning, rawContent, streamFinished, finishReason, isImplicitThinkingModel) {
+      let reasoning = explicitReasoning || '';
+      let content = rawContent || '';
+      let thinkingActive = false;
+
+      const trimmedStart = content.trimStart();
+      const closeIdx = content.indexOf('</think>');
+
+      if (trimmedStart.startsWith('<think>')) {
+        const openIdx = content.indexOf('<think>');
+        if (closeIdx !== -1 && closeIdx > openIdx) {
+          const extracted = content.slice(openIdx + 7, closeIdx).trim();
+          reasoning = reasoning ? `${reasoning}\n${extracted}` : extracted;
+          content = content.slice(closeIdx + 8).replace(/^\s+/, '');
+        } else {
+          const extracted = content.slice(openIdx + 7).trimStart();
+          reasoning = reasoning ? `${reasoning}\n${extracted}` : extracted;
+          content = '';
+          thinkingActive = !streamFinished;
+        }
+      } else if (closeIdx !== -1) {
+        const extracted = content.slice(0, closeIdx).trim();
+        reasoning = reasoning ? `${reasoning}\n${extracted}` : extracted;
+        content = content.slice(closeIdx + 8).replace(/^\s+/, '');
+      } else if (!explicitReasoning && isImplicitThinkingModel && content.length > 0) {
+        if (!streamFinished) {
+          reasoning = content;
+          content = '';
+          thinkingActive = true;
+        } else if (finishReason === 'length') {
+          reasoning = content.trim();
+          content = '';
+        }
+      }
+
+      if (explicitReasoning && !content && !streamFinished) {
+        thinkingActive = true;
+      }
+
+      return { reasoning, content, thinkingActive };
     }
 
     async function sendMessage() {
+      if (activeAbortController) return;
       const text = promptInput.value.trim();
       if (!text) return;
 
       promptInput.value = '';
-      promptInput.style.height = 'auto';
 
-      appendMessage('user', text);
+      appendUserMessage(text);
       chatMessages.push({ role: 'user', content: text });
 
-      const botBubble = appendMessage('bot', '');
-      const cursor = document.createElement('span');
-      cursor.className = 'typing-cursor';
-      botBubble.appendChild(cursor);
+      const ui = createBotMessageElements();
+      let userToggledReasoning = false;
 
-      // Create live stats container inside bubble
-      const hud = document.createElement('div');
-      hud.className = 'stats-hud';
-      hud.innerHTML = `
-        <div class="hud-stat ttft">⏱️ TTFT: <strong>--</strong></div>
-        <div class="hud-stat tps">⚡ Throughput: <strong>-- tok/s</strong></div>
-        <div class="hud-stat tokens">🔢 Tokens: <strong>0</strong></div>
-        <div class="hud-stat total">🕒 Time: <strong>0.00s</strong></div>
-      `;
+      ui.reasoningSummary.addEventListener('click', () => {
+        userToggledReasoning = true;
+      });
+
+      function setReasoningOpen(shouldOpen) {
+        if (ui.reasoningDetails.open !== shouldOpen) {
+          ui.reasoningDetails.open = shouldOpen;
+        }
+      }
 
       const sendBtn = document.getElementById('send-button');
       const stopBtn = document.getElementById('stop-button');
-      sendBtn.style.display = 'none';
-      stopBtn.style.display = 'flex';
+      sendBtn.hidden = true;
+      stopBtn.hidden = false;
 
       const depSelect = document.getElementById('deployment-select');
+      const selectedOpt = depSelect.selectedOptions[0];
+      const selectedModel = (selectedOpt && selectedOpt.dataset.model) || '';
+      const isImplicitThinkingModel = /(?:qwen3|qwq|deepseek-r1)/i.test(selectedModel);
+
       const tempVal = parseFloat(document.getElementById('param-temp').value) || 0.7;
-      const maxTokensVal = parseInt(document.getElementById('param-max-tokens').value) || 512;
+      const maxTokensVal = parseInt(document.getElementById('param-max-tokens').value, 10) || 2048;
 
       activeAbortController = new AbortController();
+
+      let explicitReasoning = '';
+      let rawContent = '';
+      let finishReason = null;
+      let streamFinished = false;
+      let hadError = false;
+
+      function renderBotState(isFinal) {
+        const parsed = splitReasoningAndAnswer(
+          explicitReasoning,
+          rawContent,
+          isFinal,
+          finishReason,
+          isImplicitThinkingModel
+        );
+
+        if (parsed.reasoning) {
+          ui.reasoningDetails.hidden = false;
+          ui.reasoningBody.textContent = parsed.reasoning;
+          ui.reasoningLabel.textContent = parsed.thinkingActive
+            ? 'Thinking…'
+            : 'Reasoning / Thinking Process';
+          if (!userToggledReasoning) {
+            setReasoningOpen(parsed.thinkingActive || (isFinal && !parsed.content));
+          }
+        } else {
+          ui.reasoningDetails.hidden = true;
+        }
+
+        ui.answerText.textContent = parsed.content;
+
+        if (isFinal && !hadError && !parsed.content && parsed.reasoning) {
+          ui.answerNote.hidden = false;
+          ui.answerNote.textContent =
+            '[Token limit reached during reasoning before the final answer began. Expand Reasoning above or increase Max Tokens.]';
+        } else {
+          ui.answerNote.hidden = true;
+        }
+
+        return parsed;
+      }
+
+      function processSseLine(line) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('data: ')) return;
+        const jsonStr = trimmed.slice(6);
+        if (jsonStr === '[DONE]') {
+          streamFinished = true;
+          return;
+        }
+
+        try {
+          const evt = JSON.parse(jsonStr);
+          if (evt.type === 'reasoning') {
+            explicitReasoning += evt.content || '';
+            renderBotState(false);
+          } else if (evt.type === 'token') {
+            rawContent += evt.content || '';
+            renderBotState(false);
+          } else if (evt.type === 'stats') {
+            ui.ttftStrong.textContent = evt.ttft_ms ? `${evt.ttft_ms.toFixed(1)} ms` : '--';
+            ui.tpsStrong.textContent = `${evt.tps.toFixed(1)} tok/s`;
+            ui.tokensStrong.textContent = String(evt.tokens);
+            ui.totalStrong.textContent = `${evt.elapsed_s.toFixed(2)}s`;
+          } else if (evt.type === 'done') {
+            finishReason = evt.finish_reason || finishReason;
+            ui.ttftStrong.textContent = `${evt.ttft_ms.toFixed(1)} ms`;
+            ui.tpsStrong.textContent = `${evt.tps.toFixed(1)} tok/s`;
+            ui.tokensStrong.textContent = `${evt.tokens} tok`;
+            ui.totalStrong.textContent = `${(evt.total_ms / 1000).toFixed(2)}s`;
+            if (evt.tpot_ms) {
+              const tpotStat = createHudStat('tpot', '⏳ TPOT: ', `${evt.tpot_ms.toFixed(1)} ms`);
+              ui.hud.appendChild(tpotStat.stat);
+            }
+            streamFinished = true;
+          } else if (evt.type === 'error') {
+            hadError = true;
+            ui.answerText.textContent = `[Error: ${evt.message}]`;
+            streamFinished = true;
+          }
+        } catch (_parseErr) {
+          console.warn('Error parsing SSE chunk event');
+        }
+      }
 
       try {
         const response = await fetch('/api/chat/stream', {
@@ -663,75 +1017,56 @@ HTML_PAGE = """<!DOCTYPE html>
         const reader = response.body.getReader();
         const decoder = new TextDecoder('utf-8');
         let buffer = '';
-        let assistantContent = '';
 
-        botBubble.appendChild(hud);
-
-        while (true) {
+        while (!streamFinished) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            buffer += decoder.decode();
+            if (buffer.trim()) {
+              processSseLine(buffer);
+            }
+            break;
+          }
 
           buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\\n');
-          buffer = lines.pop(); // Keep unfinished line in buffer
+          const lines = buffer.split('\n');
+          buffer = lines.pop();
 
           for (const line of lines) {
-            const trimmed = line.trim();
-            if (!trimmed.startsWith('data: ')) continue;
-            const jsonStr = trimmed.slice(6);
-            if (jsonStr === '[DONE]') continue;
-
-            try {
-              const evt = JSON.parse(jsonStr);
-              if (evt.type === 'token') {
-                assistantContent += evt.content;
-                // Update text node before cursor
-                botBubble.childNodes[0].nodeValue = assistantContent;
-              } else if (evt.type === 'stats') {
-                hud.querySelector('.ttft strong').textContent = evt.ttft_ms ? `${evt.ttft_ms.toFixed(1)} ms` : '--';
-                hud.querySelector('.tps strong').textContent = `${evt.tps.toFixed(1)} tok/s`;
-                hud.querySelector('.tokens strong').textContent = evt.tokens;
-                hud.querySelector('.total strong').textContent = `${evt.elapsed_s.toFixed(2)}s`;
-              } else if (evt.type === 'done') {
-                hud.querySelector('.ttft strong').textContent = `${evt.ttft_ms.toFixed(1)} ms`;
-                hud.querySelector('.tps strong').textContent = `${evt.tps.toFixed(1)} tok/s`;
-                hud.querySelector('.tokens strong').textContent = `${evt.tokens} tok`;
-                hud.querySelector('.total strong').textContent = `${(evt.total_ms / 1000).toFixed(2)}s`;
-                if (evt.tpot_ms) {
-                  const tpotElem = document.createElement('div');
-                  tpotElem.className = 'hud-stat';
-                  tpotElem.innerHTML = `⏳ TPOT: <strong>${evt.tpot_ms.toFixed(1)} ms</strong>`;
-                  hud.appendChild(tpotElem);
-                }
-              } else if (evt.type === 'error') {
-                botBubble.childNodes[0].nodeValue = `[Error: ${evt.message}]`;
-              }
-            } catch (err) {
-              console.warn("Error parsing chunk event:", err);
-            }
+            processSseLine(line);
           }
+
           const chatHist = document.getElementById('chat-history');
           chatHist.scrollTop = chatHist.scrollHeight;
         }
 
-        chatMessages.push({ role: 'assistant', content: assistantContent });
+        const finalParsed = renderBotState(true);
+        if (!hadError && (finalParsed.content || finalParsed.reasoning)) {
+          chatMessages.push({
+            role: 'assistant',
+            content: finalParsed.content || finalParsed.reasoning
+          });
+        }
       } catch (err) {
-        if (err.name === 'AbortError') {
-          botBubble.childNodes[0].nodeValue += " [Generation cancelled]";
-        } else {
-          botBubble.childNodes[0].nodeValue += ` [Error: ${err.message}]`;
-        }
+        hadError = true;
+        const partial = renderBotState(true);
+        const suffix = err.name === 'AbortError'
+          ? ' [Generation cancelled]'
+          : ` [Error: ${err.message}]`;
+        ui.answerText.textContent = (partial.content || '') + suffix;
       } finally {
-        if (cursor.parentNode) {
-          cursor.remove();
+        if (ui.cursor.parentNode) {
+          ui.cursor.remove();
         }
-        sendBtn.style.display = 'flex';
-        stopBtn.style.display = 'none';
+        sendBtn.hidden = false;
+        stopBtn.hidden = true;
         activeAbortController = null;
+        const chatHist = document.getElementById('chat-history');
+        chatHist.scrollTop = chatHist.scrollHeight;
       }
     }
 
-    window.addEventListener('DOMContentLoaded', loadDeployments);
+    window.addEventListener('DOMContentLoaded', () => loadDeployments(false));
   </script>
 </body>
 </html>
@@ -739,7 +1074,11 @@ HTML_PAGE = """<!DOCTYPE html>
 
 
 class ChatRequestHandler(BaseHTTPRequestHandler):
-    """Handles HTTP requests for chat UI and SSE streaming proxy."""
+    """Handles HTTP requests for chat UI and SSE streaming proxy.
+
+    TODO(security): Local loopback (127.0.0.1) developer tool; add user authentication,
+    session management, and CSRF tokens before ever binding to a non-loopback interface.
+    """
 
     server_context: Dict[str, Any] = {}
 
@@ -747,16 +1086,51 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
         """Suppress standard HTTP server access logs to keep terminal tidy."""
         pass
 
+    def _send_security_headers(self, csp_nonce: Optional[str] = None) -> None:
+        """Attaches standard browser security and isolation headers."""
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+        self.send_header(
+            "Permissions-Policy",
+            "camera=(), geolocation=(), microphone=(), focus-without-user-activation=()",
+        )
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if csp_nonce:
+            csp = (
+                f"default-src 'self'; "
+                f"script-src 'nonce-{csp_nonce}' 'strict-dynamic' 'report-sample'; "
+                f"style-src 'self' 'nonce-{csp_nonce}'; "
+                f"img-src 'self' data:; "
+                f"connect-src 'self'; "
+                f"object-src 'none'; "
+                f"base-uri 'none'; "
+                f"frame-ancestors 'none'; "
+                f"form-action 'self'"
+            )
+            self.send_header("Content-Security-Policy", csp)
+
+        origin = self.headers.get("Origin")
+        port = getattr(self.server, "server_port", 8080)
+        allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+        if origin in allowed_origins:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+
     def do_GET(self) -> None:
         """Serves HTML SPA, deployments registry, and status endpoints."""
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
         if path in ["/", "/index.html"]:
-            content = HTML_PAGE.encode("utf-8")
+            nonce = secrets.token_urlsafe(16)
+            rendered_html = HTML_PAGE.replace("__CSP_NONCE__", nonce)
+            content = rendered_html.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(content)))
+            self._send_security_headers(csp_nonce=nonce)
             self.end_headers()
             self.wfile.write(content)
             return
@@ -766,7 +1140,9 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
             payload = json.dumps({"deployments": deployments}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(payload)))
+            self._send_security_headers()
             self.end_headers()
             self.wfile.write(payload)
             return
@@ -775,15 +1151,24 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
             ctx = self.server_context
             payload = json.dumps({
                 "status": "online",
+                "default_deployment_id": ctx.get("deployment_id"),
                 "default_model": ctx.get("model"),
                 "default_endpoint": ctx.get("endpoint"),
                 "mock_mode": ctx.get("mock", False),
             }).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(payload)))
+            self._send_security_headers()
             self.end_headers()
             self.wfile.write(payload)
+            return
+
+        elif path == "/favicon.ico":
+            self.send_response(204)
+            self._send_security_headers()
+            self.end_headers()
             return
 
         else:
@@ -800,31 +1185,31 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
         body = self.rfile.read(content_len).decode("utf-8")
         try:
             req_data = json.loads(body)
-        except Exception as e:
-            self.send_error(400, f"Malformed JSON: {e}")
+        except Exception:
+            self.send_error(400, "Malformed JSON payload")
             return
 
         messages = req_data.get("messages", [])
         dep_id = req_data.get("deployment_id")
-        max_tokens = req_data.get("max_tokens", 512)
-        temperature = req_data.get("temperature", 0.7)
+        max_tokens = int(req_data.get("max_tokens", 2048))
+        temperature = float(req_data.get("temperature", 0.7))
 
-        # Prepare SSE response headers
+        # HTTP/1.0 SSE stream without Content-Length must close on completion so
+        # BaseHTTPRequestHandler does not block the client reader waiting for keep-alive.
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self._send_security_headers()
         self.end_headers()
+        self.close_connection = True
 
-        # Check if server is running in mock mode
         mock_mode = self.server_context.get("mock", False)
         if mock_mode:
             last_prompt = messages[-1]["content"] if messages else "Hello"
             self._stream_mock_response(last_prompt, max_tokens)
             return
 
-        # Target resolution
         target_url, model_name, _, _ = resolve_deployment_target(
             identifier=dep_id or self.server_context.get("deployment_id"),
             endpoint=self.server_context.get("endpoint"),
@@ -836,7 +1221,6 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
             "User-Agent": "fulcrum-chat/1.0",
         }
 
-        # Obtain token for Vertex AI endpoints
         if "aiplatform.googleapis.com" in target_url:
             token = TOKEN_MANAGER.get_token()
             if token:
@@ -875,7 +1259,6 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
 
             self._send_sse_event(item)
 
-            # Send periodic live stats updates every 5 tokens
             if tokens_count % 5 == 0:
                 elapsed = now - start_time
                 ttft_ms = (first_token_time - start_time) * 1000.0 if first_token_time else 0.0
@@ -903,6 +1286,7 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
             "tokens": tokens_count,
             "tps": round(final_tps, 1),
             "total_ms": round(total_time_ms, 1),
+            "finish_reason": "stop",
         })
 
     def _stream_remote_response(
@@ -912,69 +1296,183 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
         payload: Dict[str, Any],
         retried: bool = False,
     ) -> None:
-        """Proxies streaming request to remote endpoint and measures metrics."""
+        """Proxies streaming or non-streaming response from remote endpoint and measures metrics."""
+        request_url = url
+        upgraded_to_stream_raw = False
+        if (
+            "aiplatform.googleapis.com" in url
+            and url.endswith(":rawPredict")
+            and payload.get("stream")
+        ):
+            with _STREAM_CAPABILITY_LOCK:
+                can_try_stream = url not in _NO_STREAM_RAW_PREDICT_URLS
+            if can_try_stream:
+                request_url = url[: -len(":rawPredict")] + ":streamRawPredict"
+                upgraded_to_stream_raw = True
+
         data_bytes = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(url, data=data_bytes, headers=headers, method="POST")
+        req = urllib.request.Request(request_url, data=data_bytes, headers=headers, method="POST")
 
         start_time = time.perf_counter()
         first_token_time: Optional[float] = None
         tokens_count = 0
+        saw_sse_data = False
+        non_sse_lines: List[str] = []
+        finish_reason: Optional[str] = None
+        usage_completion_tokens: Optional[int] = None
+
+        def record_piece(event_type: str, text_piece: str) -> None:
+            nonlocal first_token_time, tokens_count
+            now = time.perf_counter()
+            if first_token_time is None:
+                first_token_time = now
+            tokens_count += 1
+            self._send_sse_event({"type": event_type, "content": text_piece})
+
+            if tokens_count % 5 == 0:
+                elapsed = now - start_time
+                ttft_ms = (first_token_time - start_time) * 1000.0
+                decode_s = now - first_token_time
+                rate_window = decode_s if decode_s >= 0.05 else max(0.001, elapsed)
+                tps = tokens_count / max(0.001, rate_window)
+                self._send_sse_event({
+                    "type": "stats",
+                    "ttft_ms": round(ttft_ms, 1),
+                    "tokens": tokens_count,
+                    "tps": round(tps, 1),
+                    "elapsed_s": round(elapsed, 2),
+                })
 
         try:
             with urllib.request.urlopen(req, timeout=120) as response:
                 for line in response:
-                    decoded = line.decode("utf-8").strip()
-                    if not decoded.startswith("data: ") or decoded == "data: [DONE]":
+                    decoded = line.decode("utf-8", errors="replace").strip()
+                    if not decoded:
                         continue
+                    if decoded == "data: [DONE]":
+                        saw_sse_data = True
+                        continue
+                    if not decoded.startswith("data: "):
+                        non_sse_lines.append(decoded)
+                        continue
+
+                    saw_sse_data = True
                     chunk_str = decoded[6:]
                     try:
                         chunk = json.loads(chunk_str)
-                        choices = chunk.get("choices", [])
-                        if choices and "delta" in choices[0]:
-                            delta = choices[0]["delta"]
-                            content = delta.get("content", "")
-                            if content:
-                                now = time.perf_counter()
-                                if first_token_time is None:
-                                    first_token_time = now
-                                tokens_count += 1
+                        usage = chunk.get("usage")
+                        if isinstance(usage, dict) and usage.get("completion_tokens"):
+                            usage_completion_tokens = int(usage["completion_tokens"])
 
-                                self._send_sse_event({"type": "token", "content": content})
-
-                                # Send live stats update every 5 tokens
-                                if tokens_count % 5 == 0:
-                                    elapsed = now - start_time
-                                    ttft_ms = (first_token_time - start_time) * 1000.0
-                                    gen_duration = max(0.001, now - first_token_time)
-                                    tps = tokens_count / gen_duration
-                                    self._send_sse_event({
-                                        "type": "stats",
-                                        "ttft_ms": round(ttft_ms, 1),
-                                        "tokens": tokens_count,
-                                        "tps": round(tps, 1),
-                                        "elapsed_s": round(elapsed, 2),
-                                    })
+                        choices = chunk.get("choices") or []
+                        if choices:
+                            choice0 = choices[0]
+                            if choice0.get("finish_reason"):
+                                finish_reason = choice0["finish_reason"]
+                            delta = (
+                                choice0.get("delta")
+                                if isinstance(choice0.get("delta"), dict)
+                                else choice0.get("message")
+                                if isinstance(choice0.get("message"), dict)
+                                else {}
+                            )
+                            reasoning_piece = (
+                                delta.get("reasoning_content")
+                                or delta.get("reasoning")
+                                or ""
+                            )
+                            content_piece = (
+                                delta.get("content")
+                                or choice0.get("text")
+                                or ""
+                            )
+                            if reasoning_piece:
+                                record_piece("reasoning", reasoning_piece)
+                            if content_piece:
+                                record_piece("token", content_piece)
                     except json.JSONDecodeError:
                         continue
 
+            # Fallback when upstream endpoint returns a single non-streaming JSON body
+            if not saw_sse_data and non_sse_lines:
+                try:
+                    body_json = json.loads("\n".join(non_sse_lines))
+                    usage = body_json.get("usage")
+                    if isinstance(usage, dict) and usage.get("completion_tokens"):
+                        usage_completion_tokens = int(usage["completion_tokens"])
+
+                    choices = body_json.get("choices") or []
+                    if choices:
+                        choice0 = choices[0]
+                        finish_reason = choice0.get("finish_reason") or finish_reason
+                        msg = choice0.get("message") if isinstance(choice0.get("message"), dict) else {}
+                        reasoning_full = msg.get("reasoning_content") or msg.get("reasoning") or ""
+                        content_full = msg.get("content") or choice0.get("text") or ""
+                        if reasoning_full:
+                            record_piece("reasoning", reasoning_full)
+                        if content_full:
+                            record_piece("token", content_full)
+                    elif isinstance(body_json.get("predictions"), list) and body_json["predictions"]:
+                        pred0 = body_json["predictions"][0]
+                        if isinstance(pred0, str) and pred0:
+                            record_piece("token", pred0)
+                        elif isinstance(pred0, dict):
+                            pred_text = (
+                                pred0.get("content")
+                                or pred0.get("output")
+                                or pred0.get("generated_text")
+                                or ""
+                            )
+                            if pred_text:
+                                record_piece("token", str(pred_text))
+                except json.JSONDecodeError:
+                    pass
+
             end_time = time.perf_counter()
             total_time_ms = (end_time - start_time) * 1000.0
-            ttft_ms = ((first_token_time - start_time) * 1000.0) if first_token_time else 0.0
-            decode_duration = max(0.001, end_time - (first_token_time or end_time))
-            tpot_ms = (decode_duration / max(1, tokens_count - 1)) * 1000.0 if tokens_count > 1 else 0.0
-            final_tps = tokens_count / decode_duration if decode_duration > 0 else 0.0
+            ttft_ms = ((first_token_time - start_time) * 1000.0) if first_token_time else total_time_ms
+            raw_decode_s = max(0.0, end_time - (first_token_time or end_time))
+            total_s = max(0.001, end_time - start_time)
+            final_tokens = (
+                usage_completion_tokens
+                if (usage_completion_tokens and not saw_sse_data)
+                else tokens_count
+            )
+
+            # Vertex :rawPredict buffers the entire SSE stream at the gateway and flushes all
+            # chunks in a few milliseconds; fall back to turnaround duration to avoid bogus >10k tok/s.
+            is_buffered_burst = (not saw_sse_data) or (
+                final_tokens > 5 and raw_decode_s < 0.05 and (ttft_ms / 1000.0) > (raw_decode_s * 5.0)
+            )
+            if is_buffered_burst:
+                final_tps = final_tokens / total_s if final_tokens > 0 else 0.0
+                tpot_ms = (total_time_ms / final_tokens) if final_tokens > 0 else 0.0
+            else:
+                decode_duration = max(0.001, raw_decode_s)
+                tpot_ms = (decode_duration / max(1, final_tokens - 1)) * 1000.0 if final_tokens > 1 else 0.0
+                final_tps = final_tokens / decode_duration if final_tokens > 0 else 0.0
 
             self._send_sse_event({
                 "type": "done",
                 "ttft_ms": round(ttft_ms, 1),
                 "tpot_ms": round(tpot_ms, 1),
-                "tokens": tokens_count,
+                "tokens": final_tokens,
                 "tps": round(final_tps, 1),
                 "total_ms": round(total_time_ms, 1),
+                "finish_reason": finish_reason,
             })
 
         except urllib.error.HTTPError as e:
-            # Handle token expiration (401 Unauthorized) with transparent refresh
+            # Transparently fall back to :rawPredict when :streamRawPredict is unsupported on an endpoint
+            if upgraded_to_stream_raw and e.code in (400, 404, 405, 501):
+                try:
+                    e.read()
+                except Exception:
+                    pass
+                with _STREAM_CAPABILITY_LOCK:
+                    _NO_STREAM_RAW_PREDICT_URLS.add(url)
+                return self._stream_remote_response(url, headers, payload, retried=retried)
+
             if e.code == 401 and not retried and "aiplatform.googleapis.com" in url:
                 fresh_token = TOKEN_MANAGER.get_token(force_refresh=True)
                 if fresh_token:
@@ -993,6 +1491,18 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
 
         except Exception as e:
             self._send_sse_event({"type": "error", "message": str(e)})
+
+
+class LocalThreadingHTTPServer(ThreadingHTTPServer):
+    """Avoids slow reverse-DNS socket.getfqdn() stalls on macOS loopback."""
+
+    allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 def find_free_port(start_port: int = 8080) -> int:
@@ -1060,7 +1570,7 @@ Examples:
         "mock": args.mock,
     }
 
-    httpd = ThreadingHTTPServer(server_address, ChatRequestHandler)
+    httpd = LocalThreadingHTTPServer(server_address, ChatRequestHandler)
     local_url = f"http://{args.host}:{port}"
 
     print("=" * 72)
